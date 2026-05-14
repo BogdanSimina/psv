@@ -1,0 +1,123 @@
+#  montam drive-ul google colab si importam librariile necesare
+from google.colab import drive
+drive.mount('/content/drive')
+
+import os
+import numpy as np
+import librosa
+import cv2
+import matplotlib.pyplot as plt
+import tensorflow as tf
+from tensorflow.keras.models import load_model, Model
+from tensorflow.keras.layers import Dense
+from tensorflow.keras.utils import to_categorical
+from tensorflow.keras.callbacks import EarlyStopping
+
+#  definim parametrii globali (ca in fma small) 
+SR = 22050  # sample rate
+N_MELS = 128  # numar benzi mel
+HOP_LENGTH = 512  # hop length pentru spectrograma
+FRAME_DURATION = 1.0  # durata frame in secunde
+TARGET_SIZE = (224, 224)  # dimensiunea imaginii
+T = 10  # numar de frame-uri
+BATCH_SIZE = 32  # batch size
+
+#  definim generatorul de date pentru gtzan 
+class GTZANDataGenerator(tf.keras.utils.Sequence):
+    def __init__(self, gtzan_dir, batch_size, label_map, shuffle=True):
+        self.gtzan_dir = gtzan_dir
+        self.batch_size = batch_size
+        self.label_map = label_map
+        self.shuffle = shuffle
+        self.files = []
+        for genre_id in os.listdir(gtzan_dir):
+            genre_path = os.path.join(gtzan_dir, genre_id)
+            for f in os.listdir(genre_path):
+                if f.endswith(".wav"):
+                    self.files.append((os.path.join(genre_path, f), int(genre_id)))
+        self.on_epoch_end()
+
+    def __len__(self):
+        return len(self.files) // self.batch_size
+
+    def __getitem__(self, idx):
+        X, y = [], []
+        for file_path, label in self.files[idx * self.batch_size:(idx + 1) * self.batch_size]:
+            try:
+                # incarcam fisier audio
+                y_audio, _ = librosa.load(file_path, sr=SR)
+                # extragem spectrograma mel
+                mel = librosa.feature.melspectrogram(y=y_audio, sr=SR, n_mels=N_MELS)
+                mel_db = librosa.power_to_db(mel, ref=np.max)
+
+                # impartim in frame-uri
+                frames_per_segment = int(FRAME_DURATION * SR / HOP_LENGTH)
+                segments = []
+                for i in range(0, mel_db.shape[1] - frames_per_segment + 1, frames_per_segment):
+                    segment = mel_db[:, i:i + frames_per_segment]
+                    if segment.shape[1] != frames_per_segment:
+                        continue
+                    # redimensionam imaginea si normalizam
+                    seg_img = cv2.resize(segment, TARGET_SIZE)
+                    seg_img = (seg_img - seg_img.min()) / (seg_img.max() - seg_img.min() + 1e-6)
+                    seg_img = np.stack([seg_img]*3, axis=-1)  # rgb
+                    segments.append(seg_img)
+
+                if len(segments) >= T:
+                    segments = segments[:T]
+                    X.append(np.array(segments))
+                    y.append(label)
+            except Exception as e:
+                print(f"[error] {file_path}: {e}")
+                continue
+
+        if len(X) == 0 or len(y) == 0:
+            print(f"[empty batch] la index {idx} — reincercam...")
+            return self.__getitem__((idx + 1) % self.__len__())
+
+        return np.array(X), to_categorical(y, num_classes=10)
+
+    def on_epoch_end(self):
+        if self.shuffle:
+            np.random.shuffle(self.files)
+
+#  initializare generator gtzan 
+GTZAN_PATH = '/content/drive/MyDrive/GTZAN_dataset'
+label_map_gtzan = {str(i): i for i in range(10)}
+gtzan_gen = GTZANDataGenerator(gtzan_dir=GTZAN_PATH, batch_size=BATCH_SIZE, label_map=label_map_gtzan)
+
+# testam forma datelor
+x_sample, y_sample = gtzan_gen[0]
+print("x shape:", x_sample.shape)  # ar trebui sa fie (batch_size, 10, 224, 224, 3)
+print("y shape:", y_sample.shape)  # (batch_size, 10)
+
+#  incarcam modelul antrenat pe fma small 
+fma_model_path = '/content/drive/MyDrive/psv_output/final_model.h5'
+old_model = load_model(fma_model_path)
+
+#  inlocuim ultimul strat pentru 10 clase 
+for layer in old_model.layers:
+    layer.trainable = True  # setam toate straturile ca antrenabile (optional)
+
+x = old_model.layers[-2].output  # luam output-ul penultimului strat
+new_output = Dense(10, activation='softmax')(x)  # adaugam un strat dense pentru 10 clase
+model = Model(inputs=old_model.input, outputs=new_output)
+
+# compilam modelul
+model.compile(optimizer='adam', loss='categorical_crossentropy', metrics=['accuracy'])
+
+# antrenare pe gtzan
+early_stop = EarlyStopping(monitor='loss', patience=3)  # oprire timpurie daca loss-ul nu mai scade
+history_gtzan = model.fit(gtzan_gen, epochs=10, callbacks=[early_stop])
+
+# salvam modelul antrenat 
+model.save('/content/drive/MyDrive/psv_output/finetuned_on_gtzan.h5')
+
+#  plotam rezultatele 
+plt.plot(history_gtzan.history['accuracy'], label='accuracy')
+plt.plot(history_gtzan.history['loss'], label='loss')
+plt.title("fine-tuning pe gtzan")
+plt.xlabel("epoca")
+plt.legend()
+plt.grid(True)
+plt.show()

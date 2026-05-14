@@ -1,0 +1,163 @@
+# importam librarii necesare
+import os
+import numpy as np
+import librosa
+import cv2
+import tensorflow as tf
+import pandas as pd
+import matplotlib.pyplot as plt
+
+# importam module din keras
+from tensorflow.keras.applications import VGG16
+from tensorflow.keras.layers import Input, TimeDistributed, LSTM, Dense, Flatten
+from tensorflow.keras.models import Model
+from tensorflow.keras.callbacks import ModelCheckpoint, EarlyStopping
+from tensorflow.keras.utils import to_categorical
+from sklearn.model_selection import train_test_split
+
+# montam drive-ul google colab
+from google.colab import drive
+drive.mount('/content/drive')
+
+# setari generale
+AUDIO_DIR = "/content/fma_data/fma_small" # directorul cu fisiere audio
+METADATA_FILE = "/content/fma_data/fma_metadata/tracks.csv" # fisierul cu metadate
+SAVE_DIR = "/content/drive/MyDrive/psv_output" # directorul unde salvam modelele
+
+# parametrii audio
+SR = 22050 # sample rate
+N_MELS = 128 # numar de benzi mel
+HOP_LENGTH = 512 # hop length pentru spectrograma
+FRAME_DURATION = 1.0 # durata unui frame
+TARGET_SIZE = (224, 224) # dimensiunea imaginii
+T = 10 # numar de frame-uri pentru fiecare exemplu
+BATCH_SIZE = 8
+EPOCHS = 100
+
+# cream directorul daca nu exista
+os.makedirs(SAVE_DIR, exist_ok=True)
+
+# incarcam metadatele
+print("Loading metadata...")
+tracks = pd.read_csv(METADATA_FILE, index_col=0, header=[0, 1])
+labels_df = tracks[tracks[('set', 'subset')] == 'small']
+genres = labels_df[('track', 'genre_top')].dropna().unique().tolist()
+label_map = {genre: idx for idx, genre in enumerate(genres)}
+
+# generatorul de date personalizat
+class DataGenerator(tf.keras.utils.Sequence):
+    def __init__(self, file_paths, labels_df, batch_size, audio_dir, label_map, shuffle=True):
+        self.file_paths = file_paths
+        self.labels_df = labels_df
+        self.batch_size = batch_size
+        self.audio_dir = audio_dir
+        self.label_map = label_map
+        self.shuffle = shuffle
+        self.on_epoch_end()
+
+    def __len__(self):
+        return len(self.file_paths) // self.batch_size
+
+    def __getitem__(self, idx):
+        X, y = [], []
+        for file in self.file_paths[idx * self.batch_size:(idx + 1) * self.batch_size]:
+            file_id = int(os.path.splitext(file)[0])
+            if file_id not in self.labels_df.index:
+                continue
+            genre = self.labels_df.loc[file_id, ('track', 'genre_top')]
+            if pd.isna(genre) or genre not in self.label_map:
+                continue
+            label = self.label_map[genre]
+            audio_path = os.path.join(self.audio_dir, str(file_id // 1000).zfill(3), file)
+
+            try:
+                # incarcam fisierul audio
+                y_audio, _ = librosa.load(audio_path, sr=SR)
+                # extragem spectrograma mel
+                mel = librosa.feature.melspectrogram(y=y_audio, sr=SR, n_mels=N_MELS)
+                mel_db = librosa.power_to_db(mel, ref=np.max)
+
+                frames_per_segment = int(FRAME_DURATION * SR / HOP_LENGTH)
+                segments = []
+                for i in range(0, mel_db.shape[1] - frames_per_segment + 1, frames_per_segment):
+                    segment = mel_db[:, i:i + frames_per_segment]
+                    if segment.shape[1] != frames_per_segment:
+                        continue
+                    # redimensionam segmentul
+                    seg_img = cv2.resize(segment, TARGET_SIZE)
+                    # normalizam imaginea
+                    seg_img = (seg_img - seg_img.min()) / (seg_img.max() - seg_img.min() + 1e-6)
+                    seg_img = np.stack([seg_img]*3, axis=-1) # facem imagine RGB
+                    segments.append(seg_img)
+
+                if len(segments) >= T:
+                    segments = segments[:T]
+                    X.append(np.array(segments))
+                    y.append(label)
+
+            except Exception as e:
+                continue
+
+        if len(X) == 0 or len(y) == 0:
+            return self.__getitem__((idx + 1) % self.__len__())
+
+        return np.array(X), tf.keras.utils.to_categorical(y, num_classes=len(self.label_map))
+
+# incarcam fisierele
+all_files = [f for root, _, files in os.walk(AUDIO_DIR) for f in files if f.endswith('.mp3')]
+train_files, val_files = train_test_split(all_files, test_size=0.2, random_state=42)
+train_gen = DataGenerator(train_files, labels_df, BATCH_SIZE, AUDIO_DIR, label_map)
+val_gen = DataGenerator(val_files, labels_df, BATCH_SIZE, AUDIO_DIR, label_map)
+
+# modelul cnn + lstm
+base_model = VGG16(weights='imagenet', include_top=False, input_shape=(TARGET_SIZE[0], TARGET_SIZE[1], 3))
+for layer in base_model.layers:
+    layer.trainable = False # congelam straturile
+
+x = base_model.output
+x = Flatten()(x)
+feature_extractor = Model(inputs=base_model.input, outputs=x)
+
+sequence_input = Input(shape=(T, TARGET_SIZE[0], TARGET_SIZE[1], 3))
+td_features = TimeDistributed(feature_extractor)(sequence_input)
+lstm_out = LSTM(128)(td_features)
+output = Dense(len(label_map), activation='softmax')(lstm_out)
+model = Model(inputs=sequence_input, outputs=output)
+
+# compilam modelul
+model.compile(optimizer='adam', loss='categorical_crossentropy', metrics=['accuracy'])
+model.summary()
+
+# configuram checkpoint si early stopping
+checkpoint = ModelCheckpoint(os.path.join(SAVE_DIR, "best_model.h5"), monitor='val_accuracy', save_best_only=True)
+early = EarlyStopping(monitor='val_loss', patience=3)
+
+# antrenam modelul
+history = model.fit(train_gen, validation_data=val_gen, epochs=EPOCHS, callbacks=[checkpoint, early])
+
+# salvam modelul final
+model.save(os.path.join(SAVE_DIR, "final_model.h5"))
+
+# salvam istoricul antrenarii
+import json
+with open(os.path.join(SAVE_DIR, "training_history.json"), 'w') as f:
+    json.dump(history.history, f)
+
+# plotam acuratetea si pierderea
+plt.figure(figsize=(12, 4))
+
+plt.subplot(1, 2, 1)
+plt.plot(history.history['accuracy'], label='train acc')
+plt.plot(history.history['val_accuracy'], label='val acc')
+plt.legend()
+plt.title("acuratete")
+
+plt.subplot(1, 2, 2)
+plt.plot(history.history['loss'], label='train loss')
+plt.plot(history.history['val_loss'], label='val loss')
+plt.legend()
+plt.title("pierdere")
+
+plt.tight_layout()
+plt.savefig(os.path.join(SAVE_DIR, "training_plot.png"))
+plt.show()
